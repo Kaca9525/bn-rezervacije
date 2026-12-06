@@ -94,6 +94,10 @@ try { db.exec("ALTER TABLE bookings ADD COLUMN changed TEXT"); } catch (e) {}   
 try { db.exec("ALTER TABLE bookings ADD COLUMN sms24 INTEGER DEFAULT 0"); } catch (e) {}  // 0 čeka, 1 poslat, 2 nije potreban, 3 greška
 try { db.exec("ALTER TABLE bookings ADD COLUMN smsDay INTEGER DEFAULT 0"); } catch (e) {}
 try { db.exec("ALTER TABLE services ADD COLUMN packages TEXT"); } catch (e) {}       // JSON [{qty, price, label}] - paketi tretmana uz uslugu
+try { db.exec("ALTER TABLE services ADD COLUMN img TEXT"); } catch (e) {}            // oznaka verzije slike koju je admin otpremio (svc_images)
+/* slike usluga i akcija koje admin otpremi: čuvaju se u bazi (na trajnom disku DATA_DIR), pa prežive svaki deploy
+   i ulaze u dnevne kopije baze i u „Rezervnu kopiju"; card = slika za karticu, full = uvećana slika */
+db.exec(`CREATE TABLE IF NOT EXISTS svc_images(id TEXT PRIMARY KEY, card BLOB, full BLOB, updated TEXT)`);
 /* radno vreme zaposlenih: day = "w0".."w6" (stalni raspored po danu u nedelji) ili "YYYY-MM-DD" (izmena za datum) */
 db.exec(`CREATE TABLE IF NOT EXISTS emp_hours(
   emp TEXT, day TEXT, open TEXT, close TEXT, off INTEGER DEFAULT 0, PRIMARY KEY(emp, day))`);
@@ -448,7 +452,7 @@ function cleanPackages(arr) {
   }
   return out;
 }
-const svcRow = r => r && ({ id: r.id, cat: r.cat, name: r.name, desc: r.desc, price: r.price, duration: r.duration, active: !!r.active, note: r.note || undefined, emps: r.emps ? JSON.parse(r.emps) : undefined, oldPrice: r.oldPrice == null ? undefined : r.oldPrice, cur: r.cur || undefined, aparat: r.aparat ? true : undefined, packages: r.packages ? JSON.parse(r.packages) : undefined });
+const svcRow = r => r && ({ id: r.id, cat: r.cat, name: r.name, desc: r.desc, price: r.price, duration: r.duration, active: !!r.active, note: r.note || undefined, emps: r.emps ? JSON.parse(r.emps) : undefined, oldPrice: r.oldPrice == null ? undefined : r.oldPrice, cur: r.cur || undefined, aparat: r.aparat ? true : undefined, packages: r.packages ? JSON.parse(r.packages) : undefined, img: r.img || undefined });
 const empRow = r => r && ({ id: r.id, name: r.name, cats: JSON.parse(r.cats || "[]"), title: r.title || "", active: r.active === 0 ? false : true, kind: r.kind || undefined });
 const bkRow = r => r && ({ ...r, services: JSON.parse(r.services), reminderSent: !!r.reminderSent, source: r.source || "online", sms24: r.sms24 || 0, smsDay: r.smsDay || 0 });
 /* stavka rezervacije sa paketom nosi pkg {qty,label}; u mejlovima i spiskovima piše „Naziv – Paket od 5 tretmana"
@@ -515,7 +519,8 @@ if (SITE_HOST) {
   });
 }
 const jsonSmall = express.json(), jsonBig = express.json({ limit: "50mb" });
-app.use((req, res, next) => (req.path === "/api/admin/restore" ? jsonBig : jsonSmall)(req, res, next));
+const jsonImg = express.json({ limit: "12mb" });  // otpremanje slike usluge (dve JPEG verzije u base64)
+app.use((req, res, next) => (req.path === "/api/admin/restore" ? jsonBig : req.path.startsWith("/api/admin/service-img/") ? jsonImg : jsonSmall)(req, res, next));
 app.use(cookieParser());
 app.use(compression());  // gzip: strana, cenovnik (/api/public) i ostali odgovori idu do 4x manji
 /* verzija aplikacije (otisak index.html): svaki /api odgovor je nosi u zaglavlju X-App-Ver, pa telefon na kome je
@@ -889,7 +894,37 @@ app.post("/api/admin/service-del/:id", auth, admin, (req, res) => {
   const s = db.prepare("SELECT * FROM services WHERE id=?").get(req.params.id);
   if (!s) return res.status(404).json({ error: "Usluga nije pronađena." });
   db.prepare("DELETE FROM services WHERE id=?").run(s.id);
+  db.prepare("DELETE FROM svc_images WHERE id=?").run(s.id);
   res.json({ ok: true });
+});
+/* slika usluge/akcije: pregledač je već smanji i pošalje kao JPEG (card do 600 px širine, full do 1600 px) */
+const jpegFromB64 = (v, max) => {
+  const b = Buffer.from(String(v || "").replace(/^data:image\/jpeg;base64,/, ""), "base64");
+  return b.length > 100 && b.length <= max && b[0] === 0xFF && b[1] === 0xD8 ? b : null;
+};
+app.post("/api/admin/service-img/:id", auth, admin, (req, res) => {
+  const s = db.prepare("SELECT id FROM services WHERE id=?").get(req.params.id);
+  if (!s) return res.status(404).json({ error: "Usluga nije pronađena." });
+  if ((req.body || {}).remove) {
+    db.prepare("DELETE FROM svc_images WHERE id=?").run(s.id);
+    db.prepare("UPDATE services SET img=NULL WHERE id=?").run(s.id);
+  } else {
+    const card = jpegFromB64(req.body && req.body.card, 2 * 1024 * 1024), full = jpegFromB64(req.body && req.body.full, 6 * 1024 * 1024);
+    if (!card || !full) return res.status(400).json({ error: "Slika nije ispravna ili je prevelika - izaberite JPG ili PNG fotografiju." });
+    const v = Date.now().toString(36);
+    db.prepare("INSERT OR REPLACE INTO svc_images(id,card,full,updated) VALUES(?,?,?,?)").run(s.id, card, full, new Date().toISOString());
+    db.prepare("UPDATE services SET img=? WHERE id=?").run(v, s.id);
+  }
+  res.json({ service: svcRow(db.prepare("SELECT * FROM services WHERE id=?").get(s.id)) });
+});
+/* adresa slike nosi verziju (?v=), pa pregledač sme da je čuva godinu dana; nova slika dobija novu adresu */
+app.get("/slike/:id/:size", (req, res) => {
+  const size = req.params.size === "full" ? "full" : "card";
+  const r = db.prepare(`SELECT ${size} b FROM svc_images WHERE id=?`).get(req.params.id);
+  if (!r || !r.b) return res.status(404).end();
+  res.setHeader("Content-Type", "image/jpeg");
+  res.setHeader("Cache-Control", req.query.v ? "public, max-age=31536000, immutable" : "no-cache");
+  res.end(r.b);
 });
 app.post("/api/vouchers", auth, (req, res) => {
   const { recipient, serviceId, amount, message } = req.body || {};
@@ -953,6 +988,8 @@ app.get("/api/admin/backup", auth, admin, (req, res) => {
     empHours: db.prepare("SELECT * FROM emp_hours").all(),
     vouchers: db.prepare("SELECT * FROM vouchers").all(),
     clients: db.prepare("SELECT * FROM clients").all(),
+    svcImages: db.prepare("SELECT * FROM svc_images").all().map(r => ({ id: r.id, updated: r.updated,
+      card: r.card ? r.card.toString("base64") : null, full: r.full ? r.full.toString("base64") : null })),
   };
   res.setHeader("Content-Disposition", 'attachment; filename="bn-kopija-' + dstr(new Date()) + '.json"');
   res.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -981,7 +1018,11 @@ app.post("/api/admin/restore", auth, admin, (req, res) => {
       for (const r of d.vouchers || []) if (r && r.id) n.vouchers += put("IGNORE", "vouchers", r);
       for (const r of d.clients || []) if (r && r.id && r.name) n.clients += put("IGNORE", "clients", r);
       for (const r of d.employees || []) if (r && r.id) n.employees += put("REPLACE", "employees", r);
-      for (const r of d.services || []) if (r && r.id) n.services += put("REPLACE", "services", { aparat: false, ...r });
+      for (const r of d.services || []) if (r && r.id) n.services += put("REPLACE", "services", { aparat: false, img: null, ...r });
+      for (const r of d.svcImages || []) if (r && r.id && r.card && r.full)
+        db.prepare("INSERT OR REPLACE INTO svc_images(id,card,full,updated) VALUES(?,?,?,?)").run(String(r.id), Buffer.from(r.card, "base64"), Buffer.from(r.full, "base64"), r.updated || null);
+      /* usluga bez sačuvane slike prikazuje automatsku sliku (ili nijednu), a ne praznu */
+      db.prepare("UPDATE services SET img=NULL WHERE img IS NOT NULL AND id NOT IN (SELECT id FROM svc_images)").run();
       const st = d.settings || {};
       for (const k of ["hours", "salon"]) if (st[k]) setSetting(k, st[k]);
       /* pristup osoblja se samo dopunjuje adresama iz kopije */

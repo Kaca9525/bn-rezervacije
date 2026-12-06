@@ -168,7 +168,10 @@ Prijava važi posebno za svaku adresu, pa se na novoj adresi treba jednom ponovo
    tretman u kolonu **Aparat** (npr. presoterapija, EMS, termo ćebe), pa ne zauzima zaposlene, a isti
    aparat ne može da primi dva klijenta u isto vreme; dugme **„Paketi"** uz uslugu (i uz objavljenu akciju) dodaje
    pakete tretmana sa cenama, npr. „Paket od 10 tretmana: 25.000 RSD"; klijent na kartici bira „1 tretman" ili paket,
-   a izbor i cena paketa idu u rezervaciju, potvrdu i mejl
+   a izbor i cena paketa idu u rezervaciju, potvrdu i mejl; dugme **„Slika"** (uz uslugu i uz akciju, kao i polje
+   „Slika" pri dodavanju nove usluge ili akcije) otprema fotografiju za karticu. Slika se smanji u pregledaču i čuva
+   u bazi na trajnom disku (`DATA_DIR`), pa ostaje posle svakog deploy-a i ulazi u „Rezervnu kopiju"; „Ukloni
+   otpremljenu sliku" vraća automatsku sliku iz aplikacije
 4. Pošaljite mi javnu adresu — **regenerisaću QR karticu** sa njom za minut
 
 ## Sigurnosne napomene
